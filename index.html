@@ -48,7 +48,7 @@
 </main>
 <script>
 (() => {
-  const CACHE = "fk-revamp2-3ce53de11869";
+  const CACHE = "fk-revamp2-eebe6caaf816";
   const TYPES = { html:"text/html; charset=utf-8", js:"text/javascript", css:"text/css", json:"application/json",
     txt:"text/plain; charset=utf-8", svg:"image/svg+xml", png:"image/png", jpg:"image/jpeg", jpeg:"image/jpeg",
     webp:"image/webp", ico:"image/x-icon", woff:"font/woff", woff2:"font/woff2", mp4:"video/mp4" };
@@ -57,19 +57,70 @@
         go = document.getElementById("go"), msg = document.getElementById("msg");
   const say = (t, info) => { msg.textContent = t; msg.className = "msg" + (info ? " info" : ""); };
 
-  const BROWSERS = "Open the link in Chrome, Edge, Firefox or Safari, in a normal (not private) window.";
-  if (!window.crypto || !crypto.subtle || !window.caches || !("serviceWorker" in navigator)) {
-    say("This browser can't open the preview. " + BROWSERS);
+  if (!window.crypto || !crypto.subtle) {
+    say("This browser can't open the preview. Open the link in an up-to-date Chrome, Edge, Firefox or Safari.");
     go.disabled = true; return;
   }
-  // Register early, but if it fails (network hiccup, blocked) try again on submit instead of failing forever.
+  // The service worker keeps the preview unlocked after a reload. Where it is blocked (private windows,
+  // privacy settings, extensions) the app opens from memory instead: see openFromMemory.
+  const within = (ms, promise) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), ms))]);
   let swReady = null;
-  const registerSW = () => (swReady ||= navigator.serviceWorker.register(scope + "sw.js", { scope })
-    .then(() => navigator.serviceWorker.ready)
-    .catch((err) => { swReady = null; throw err; }));
+  const registerSW = () => (swReady ||= (async () => {
+    if (!window.caches || !navigator.serviceWorker) throw new Error("service workers are not available");
+    await navigator.serviceWorker.register(scope + "sw.js", { scope });
+    await navigator.serviceWorker.ready;
+  })().catch((err) => { swReady = null; throw err; }));
   registerSW().catch(() => {});
   const step = async (name, fn) => {
     try { return await fn(); } catch (err) { err.step = name; throw err; }
+  };
+
+  const typeOf = (path) => TYPES[path.split(".").pop().toLowerCase()] || "application/octet-stream";
+
+  // Usual way in: the service worker serves the app from the browser's own storage.
+  const store = async (files) => {
+    await within(6000, registerSW());
+    if (!navigator.serviceWorker.controller) {
+      await within(3000, new Promise((ok) => navigator.serviceWorker.addEventListener("controllerchange", ok, { once: true })));
+    }
+    await caches.delete(CACHE);
+    const cache = await caches.open(CACHE);
+    const put = (path) => cache.put(scope + path, new Response(files.get(path), { headers: { "Content-Type": typeOf(path) } }));
+    try {
+      await Promise.all([...files.keys()].filter((path) => path !== "index.html").map(put));
+      // Stored last: until it is there, the locked page keeps showing, so half an app is never served.
+      await put("index.html");
+    } catch (err) { await caches.delete(CACHE).catch(() => {}); throw err; }
+  };
+
+  // Other way in: every file becomes a blob: address, and the app is pointed at those. Nothing is stored,
+  // so a reload asks for the password again. Relies on how Vite writes a build; tools/preview/README.md says what to retest.
+  const openFromMemory = (files) => {
+    const text = (path) => new TextDecoder().decode(files.get(path));
+    const urls = Object.create(null);
+    const add = (path, body) => { urls[path] = URL.createObjectURL(new Blob([body], { type: typeOf(path) })); };
+    const safe = scope.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const address = new RegExp(safe + "([\\w./-]+)", "g");
+    const point = (code) => code.replace(address, (all, path) => urls[path] || all);
+    const kind = (ext) => [...files.keys()].filter((path) => path.endsWith(ext));
+    const scripts = kind(".js").filter((path) => path !== "sw.js"), styles = kind(".css");
+    const rest = [...files.keys()].filter((path) => path !== "index.html" && !scripts.includes(path) && !styles.includes(path));
+    for (const path of rest) add(path, files.get(path));
+    for (const path of styles) add(path, point(text(path)));
+    // Scripts import each other in circles, so they use names that an import map ties to the blob addresses.
+    const imports = {};
+    for (const path of scripts) {
+      const code = point(text(path))
+        .replace(/\b(from|import)(\s*\(?\s*)(["'`])\.\/([\w.-]+\.js)\3/g, (all, word, gap, quote, name) =>
+          files.has("assets/" + name) ? `${word}${gap}${quote}preview/${name}${quote}` : all)
+        .replace(new RegExp(`"${safe}"\\+([\\w$]+)`, "g"), (all, name) => `(globalThis.previewFiles[${name}]||${all})`);
+      add(path, code);
+      imports["preview/" + path.split("/").pop()] = urls[path];
+    }
+    window.previewFiles = urls;
+    const map = `<script type="importmap">${JSON.stringify({ imports })}<\/script>`;
+    const html = point(text("index.html")).replace(/<head[^>]*>/i, (head) => head + map);
+    document.open(); document.write(html); document.close();
   };
 
   f.addEventListener("submit", async (e) => {
@@ -94,39 +145,21 @@
       try { parts = JSON.parse(text(await open(head.iv, b64(head.index)))); }
       catch { go.disabled = false; pw.setAttribute("aria-invalid", "true"); pw.select(); say("That password isn't right. Try again."); return; }
       say("Downloading the dashboard…", true);
-      await step("serviceworker", async () => {
-        await registerSW();
-        if (!navigator.serviceWorker.controller) {
-          await new Promise((resolve) => {
-            navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
-            setTimeout(resolve, 3000);
-          });
-        }
-      });
-      const cache = await step("storage", async () => { await caches.delete(CACHE); return caches.open(CACHE); });
-      const put = (path, bytes) => step("storage", () => cache.put(scope + path, new Response(bytes,
-        { headers: { "Content-Type": TYPES[path.split(".").pop().toLowerCase()] || "application/octet-stream" } })));
-      // One part at a time, to keep memory use low. index.html is stored last: until it is there,
-      // the locked page keeps showing, so a download that stops halfway never leaves half an app.
-      let start;
+      const files = new Map();
       for (const [i, part] of parts.entries()) {
         if (parts.length > 1) say(`Downloading the dashboard… part ${i + 1} of ${parts.length}`, true);
         const data = await open(part.iv, await get(part.name));
-        await Promise.all(Object.entries(part.files).map(([path, [off, len]]) => {
-          const bytes = data.slice(off, off + len);
-          if (path === "index.html") { start = bytes; return; }
-          return put(path, bytes);
-        }));
+        for (const [path, [off, len]] of Object.entries(part.files)) files.set(path, data.subarray(off, off + len));
       }
-      await put("index.html", start);
+      say("Opening the dashboard…", true);
+      try { await store(files); }
+      catch (err) { console.info("Opening the preview from memory:", err.message); openFromMemory(files); return; }
       location.reload();   // keeps a link to a page; going to the same address with a # would not load anything
     } catch (err) {
       console.error("Preview unlock failed at step:", err.step || "unpack", err);
       go.disabled = false;
       say({
         download: "The preview couldn't be downloaded. Check your connection and try again.",
-        serviceworker: "Your browser blocked the preview from starting (service workers are turned off, often in private windows or by privacy settings or extensions). " + BROWSERS,
-        storage: "Your browser didn't allow the preview to be stored. Free up some disk space or leave private browsing, then try again.",
       }[err.step] || "Something went wrong opening the preview. Reload the page and try again.");
     }
   });
