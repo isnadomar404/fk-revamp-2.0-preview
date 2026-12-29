@@ -48,7 +48,7 @@
 </main>
 <script>
 (() => {
-  const CACHE = "fk-revamp2-1b31a3df6c5e";
+  const CACHE = "fk-revamp2-6695ae3b9dc0";
   const TYPES = { html:"text/html; charset=utf-8", js:"text/javascript", css:"text/css", json:"application/json",
     txt:"text/plain; charset=utf-8", svg:"image/svg+xml", png:"image/png", jpg:"image/jpeg", jpeg:"image/jpeg",
     webp:"image/webp", ico:"image/x-icon", woff:"font/woff", woff2:"font/woff2", mp4:"video/mp4" };
@@ -73,6 +73,16 @@
   registerSW().catch(() => {});
   const step = async (name, fn) => {
     try { return await fn(); } catch (err) { err.step = name; throw err; }
+  };
+
+  // The page somebody asked for before the password: see 404.html. Only a page of this preview counts.
+  const wanted = () => {
+    try {
+      const page = sessionStorage.getItem("fk-preview-page");
+      sessionStorage.removeItem("fk-preview-page");
+      const url = page && new URL(page, location.origin);
+      return url && url.origin === location.origin && url.pathname.startsWith(scope) ? url.href : null;
+    } catch { return null; }
   };
 
   const typeOf = (path) => TYPES[path.split(".").pop().toLowerCase()] || "application/octet-stream";
@@ -152,8 +162,10 @@
         for (const [path, [off, len]] of Object.entries(part.files)) files.set(path, data.subarray(off, off + len));
       }
       say("Opening the dashboard…", true);
+      const page = wanted();
       try { await store(files); }
-      catch (err) { console.info("Opening the preview from memory:", err.message); openFromMemory(files); return; }
+      catch (err) { console.info("Opening the preview from memory:", err.message); if (page) history.replaceState(null, "", page); openFromMemory(files); return; }
+      if (page && page !== location.href) { location.replace(page); return; }
       location.reload();   // keeps a link to a page; going to the same address with a # would not load anything
     } catch (err) {
       console.error("Preview unlock failed at step:", err.step || "unpack", err);
